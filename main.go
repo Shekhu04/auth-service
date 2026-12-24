@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
+    "context"
+    "time"
+    "database/sql"
+    "errors"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -35,33 +38,6 @@ type LoginResponse struct {
     ID      string `json:"id"`
     Name    string `json:"name"`
     Email   string `json:"email"`
-}
-
-var users = make(map[string]User)
-var mu sync.Mutex
-
-func addUser(user User) bool {
-    mu.Lock()
-    defer mu.Unlock()
-
-    _, exists := users[user.Email]
-
-    if exists {
-        return false
-    }
-
-    users[user.Email] = user
-
-    return true
-}
-
-func findUserByEmail(email string) (User, bool) {
-    mu.Lock()
-    defer mu.Unlock()
-
-    user, exists := users[email]
-
-    return user, exists
 }
 
 func hashPassword(password string) (string, error){
@@ -200,15 +176,19 @@ func registerHandler(
     }
 
     // 8. Store user
-    created := addUser(user)
+    ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+    defer cancel()
+
+    created, err := addUser(ctx, user)
+
+    if err != nil {
+    http.Error(w, "Registration failed", http.StatusInternalServerError)
+    return
+    }
 
     if !created {
-        http.Error(
-            w,
-            "Email already registered",
-            http.StatusConflict,
-        )
-        return
+    http.Error(w, "Email already registered", http.StatusConflict)
+    return
     }
 
     // 9. Send success response
@@ -271,16 +251,20 @@ func registerHandler(
    }
 
    //5. Find User
-   user, exists := findUserByEmail(req.Email)
+   ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+   defer cancel()
 
-   if !exists{
-    http.Error(
-        w,
-        "Invalid email or password",
-        http.StatusUnauthorized,
-    )
+   user, err := findUserByEmail(ctx, req.Email)
+
+   if errors.Is(err, sql.ErrNoRows) {
+    http.Error(w, "Invalid credentials", http.StatusUnauthorized)
     return
-  }
+   }
+
+   if err != nil {
+    http.Error(w, "Login failed", http.StatusInternalServerError)
+    return
+   }
 
   //6. Verify Password
   isValid := verifyPassword(
@@ -320,13 +304,26 @@ json.NewEncoder(w).Encode(response)
 
 
 func main() {
+
+    // Connect to PostgreSQL
+    err := connectDB()
+
+    if err != nil {
+        fmt.Println("Database connection failed:", err)
+        return
+    }
+
+    defer db.Close()
+
+    fmt.Println("Connected to PostgreSQL successfully")
+
     http.HandleFunc("/health", healthHandler)
     http.HandleFunc("/register", registerHandler)
     http.HandleFunc("/login", loginHandler)
 
     fmt.Println("Server started on port 8080")
 
-    err := http.ListenAndServe(":8080", nil)
+    err = http.ListenAndServe(":8080", nil)
 
     if err != nil {
         fmt.Println("Server error:", err)
